@@ -495,17 +495,20 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
     # ── 5. Dynamic CLAHE blend ──
     v_enhanced = dynamic_clahe_blend(v_curved, info)
 
-    # ── 5b. Spatial halo protection (BACKLIT only) ──
-    if info.scene == SceneType.BACKLIT:
-        center, radius = _find_light_source(v_u8)
-        if center is not None:
-            h_mask = _get_halo_mask(v_u8.shape, center, radius * 2.5)
-            h_mask *= 0.65  # max 65% original blend at sun centre
-            v_enh_f = v_enhanced.astype(np.float32)
-            v_orig_f = v_u8.astype(np.float32)
-            v_enhanced = np.clip(
-                v_enh_f * (1.0 - h_mask) + v_orig_f * h_mask,
-                0, 255).astype(np.uint8)
+    # ── 5b. Spatial halo protection ──
+    # Two-level mask to kill halo without over-protecting the whole sky:
+    #   - Inner (radius × 2.0):  strong blend (0.85 max) — sun core + close halo
+    #   - Outer (radius × 4.0):  gentle blend (0.30 max) — far halo fade
+    center, radius = _find_light_source(v_u8)
+    if center is not None:
+        inner = _get_halo_mask(v_u8.shape, center, radius * 2.0) * 0.85
+        outer = _get_halo_mask(v_u8.shape, center, radius * 4.0) * 0.30
+        h_mask = np.maximum(inner, outer)   # strongest near sun, faded far
+        v_enh_f = v_enhanced.astype(np.float32)
+        v_orig_f = v_u8.astype(np.float32)
+        v_enhanced = np.clip(
+            v_enh_f * (1.0 - h_mask) + v_orig_f * h_mask,
+            0, 255).astype(np.uint8)
 
     # ── 6. Saturation compensation ──
     s_new = saturation_compensate(h, s, v_u8.astype(np.float32),
@@ -527,16 +530,44 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
 # ===========================================================================
 
 def _find_light_source(v_u8: np.ndarray):
-    """Find the centre of the brightest region (sun).  Returns (cx,cy), width."""
-    _, mask = cv2.threshold(v_u8, 245, 255, cv2.THRESH_BINARY)
-    n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
-    if n_labels > 1:
-        max_idx = np.argmax(stats[1:, cv2.CC_STAT_AREA]) + 1
-        cx, cy = centroids[max_idx]
-        width = stats[max_idx, cv2.CC_STAT_WIDTH]
-        if stats[max_idx, cv2.CC_STAT_AREA] > 40:   # real sun, not a speck
-            return (cx, cy), width
-    return None, None
+    """
+    Find the centre of a compact bright region (sun / haze-veiled sun).
+
+    Robust to scenes where the sun is veiled by haze (p99 as low as 210):
+      1. Blur first → groups sun+immediate-halo into one cluster
+      2. Adaptive threshold: min(p99.5 - 5, 245), floor 200
+      3. Compactness filter: fill > 0.45, aspect > 0.4, size > 30
+         → rejects diffuse bright sky (which is the whole top half of image)
+
+    Returns (cx, cy), size where size is max(width, height) in pixels.
+    """
+    v_blur = cv2.GaussianBlur(v_u8, (21, 21), 7)
+
+    p995 = int(np.percentile(v_blur, 99.5))
+    thresh = max(min(p995 - 5, 245), 200)
+
+    _, mask = cv2.threshold(v_blur, thresh, 255, cv2.THRESH_BINARY)
+    n_labels, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
+    if n_labels <= 1:
+        return None, None
+
+    idx = np.argmax(stats[1:, cv2.CC_STAT_AREA]) + 1
+    area = stats[idx, cv2.CC_STAT_AREA]
+    w = stats[idx, cv2.CC_STAT_WIDTH]
+    h = stats[idx, cv2.CC_STAT_HEIGHT]
+
+    if area < 300:
+        return None, None
+
+    bbox = w * h
+    fill = area / max(bbox, 1)
+    aspect = min(w, h) / max(w, h, 1)
+    size = max(w, h)
+
+    if fill < 0.45 or aspect < 0.4 or size < 30:
+        return None, None
+
+    return centroids[idx], size
 
 
 def _get_halo_mask(shape, center, safe_radius):
