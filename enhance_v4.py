@@ -1,18 +1,45 @@
 #!/usr/bin/env python3
 """
-v4: Overexposure-Aware Enhancement
-===================================
+v4: Overexposure-Aware Image Enhancement
+=========================================
 
-v3 → v4 changes (all inside the tone curve, no extra detection modules):
-  1. Highlight roll-off starts earlier (p70 vs p80) + steeper (^0.6) → sky preserved
-  2. Linear bottom segment (V < p5*0.6) → no quantization-step artifacts in deep shadows
-  3. Two-pass denoise: pre-gamma strong + post-gamma light on boosted darks (night only)
-  4. Night dual-reference WB: Gray World + bright-is-white blend
-  5. Stronger saturation: base exponent 0.65, green ×1.15, scene global boost
+Environment
+-----------
+  Python 3.8+
+  opencv-python (cv2) >= 4.5
+  numpy >= 1.20
 
-Key design: overexposure suppression is BUILT INTO the curve, not a separate sky
-detection module. The highlight roll-off naturally protects bright regions regardless
-of where they are in the image.
+  Install:  pip install opencv-python numpy
+
+Usage
+-----
+  # Single image
+  python enhance_v4.py input.jpg -o output_dir/
+
+  # Batch (all images in a directory)
+  python enhance_v4.py ./hdr-pics/11.25/ -o ./output_v4/
+
+  # Save evaluation metrics as JSON
+  python enhance_v4.py ./hdr-pics/11.25/ -o ./output_v4/ --metrics metrics.json
+
+Output
+------
+  Each input image produces:  <basename>_enhanced.jpg
+
+  Console output shows per-image metrics:
+    Ent Δ    — entropy change (higher = more information recovered)
+    OE% Δ    — overexposure ratio change (negative = less overexposure)
+    SkyGrd   — sky gradient smoothness (lower = smoother sky)
+    Contrast — mean local std (higher = more texture)
+
+Algorithm
+---------
+  v3 S-curve enhancement + three improvements:
+    1. Sun-adaptive highlight roll-off (p99>245 → steeper curve near white)
+    2. Linear shadow bottom segment (prevents quantization artifacts in V<15)
+    3. Post-gamma denoise on boosted dark regions
+
+  No spatial masks, no sky detection, no halo suppression.
 """
 
 import cv2
@@ -52,11 +79,7 @@ class SceneInfo:
     denoise_pre:       float = 0.0
     denoise_post:      float = 0.0
     wb_strength:       float = 0.0
-    hi_roll_start:     float = 0.70   # highlight roll-off start (normalised)
-    hi_roll_end:       float = 0.95
-    hi_roll_steep:     float = 0.7    # steepness exponent (<1 = steeper)
-    oe_compress_gamma: float = 1.04
-    linear_shadow_v:   float = 12.0   # V threshold for linear bottom segment
+    linear_shadow_v:   float = 12.0
     sat_global_boost:  float = 1.0
 
 
@@ -128,19 +151,19 @@ def analyse_scene(img_bgr: np.ndarray) -> SceneInfo:
 def _derive_params(s: SceneInfo):
     scene = s.scene
 
-    # --- shadow gamma (same as v3) ---
+    # shadow gamma (v3 values)
     gm = {SceneType.NIGHT: 0.38, SceneType.NIGHT_COLD: 0.38,
           SceneType.DIM_DAYLIGHT: 0.50, SceneType.BACKLIT: 0.46,
           SceneType.NORMAL: 0.80}
     s.shadow_gamma = gm[scene]
 
-    # --- S-curve contrast (same as v3) ---
+    # S-curve contrast (v3 values)
     sc = {SceneType.NIGHT: 1.5, SceneType.NIGHT_COLD: 1.5,
           SceneType.DIM_DAYLIGHT: 2.2, SceneType.BACKLIT: 2.0,
           SceneType.NORMAL: 1.4}
     s.s_curve_contrast = sc[scene]
 
-    # --- two-pass denoise (night / dim only) ---
+    # denoise
     if scene in (SceneType.NIGHT, SceneType.NIGHT_COLD):
         s.denoise_pre  = 1.0
         s.denoise_post = 0.6
@@ -154,7 +177,7 @@ def _derive_params(s: SceneInfo):
         s.denoise_pre  = 0.0
         s.denoise_post = 0.0
 
-    # --- white balance ---
+    # white balance
     if s.color_temp == 'cold':
         s.wb_strength = 0.7
     elif s.color_temp == 'warm':
@@ -166,43 +189,24 @@ def _derive_params(s: SceneInfo):
     elif scene == SceneType.NIGHT:
         s.wb_strength = 0.6
 
-    # --- highlight roll-off ---
-    # Normal scenes: if no real overexposure (p90 < 220), start at p90 (v3-like).
-    # If there IS overexposure risk (p90 > 220, e.g. bright sky), start earlier.
-    if scene == SceneType.NORMAL:
-        if s.p90 > 220:   # actual overexposure risk
-            s.hi_roll_start = max(s.p85 / 255.0, 0.75)
-            s.hi_roll_steep = 0.55
-        else:
-            s.hi_roll_start = max(s.p90 / 255.0, 0.82)  # v3-compatible
-            s.hi_roll_steep = 0.7
-    elif scene in (SceneType.DIM_DAYLIGHT, SceneType.BACKLIT):
-        s.hi_roll_start = max(s.p70 / 255.0, 0.62)
-        s.hi_roll_steep = 0.5   # aggressive sky protection
-    else:
-        s.hi_roll_start = max(s.p75 / 255.0, 0.68)
-        s.hi_roll_steep = 0.65
-
-    s.hi_roll_end = max(s.p98 / 255.0, s.hi_roll_start + 0.06)
-
-    # --- overexposure compression gamma ---
-    if scene == SceneType.BACKLIT:
-        s.oe_compress_gamma = 1.08
-    elif scene in (SceneType.DIM_DAYLIGHT, SceneType.NIGHT, SceneType.NIGHT_COLD):
-        s.oe_compress_gamma = 1.04
-    else:
-        s.oe_compress_gamma = 1.02
-
-    # --- linear shadow threshold ---
+    # linear shadow
     s.linear_shadow_v = max(s.p5 * 0.6, 8.0)
 
-    # --- global saturation boost ---
+    # saturation
     if scene in (SceneType.DIM_DAYLIGHT, SceneType.BACKLIT):
         s.sat_global_boost = 1.08
     elif scene in (SceneType.NIGHT, SceneType.NIGHT_COLD):
         s.sat_global_boost = 1.15
     else:
-        s.sat_global_boost = 1.00   # normal: no global boost (v4 had 1.02)
+        s.sat_global_boost = 1.00
+
+    # detail boost
+    if scene in (SceneType.NIGHT, SceneType.NIGHT_COLD):
+        s.detail_boost = 0.35
+    elif scene in (SceneType.DIM_DAYLIGHT, SceneType.BACKLIT):
+        s.detail_boost = 0.50
+    else:
+        s.detail_boost = 0.45
 
 
 # ===========================================================================
@@ -216,7 +220,6 @@ def white_balance(img_bgr: np.ndarray, s: SceneInfo) -> np.ndarray:
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
     v, sat = hsv[:, :, 2], hsv[:, :, 1]
 
-    # Gray World on valid pixels
     mask_gw = (v > s.p10) & (v < s.p95) & (sat > 10) & (sat < 240)
     b, g, r = cv2.split(img_bgr.astype(np.float32))
     b_m, g_m, r_m = b[mask_gw].mean(), g[mask_gw].mean(), r[mask_gw].mean()
@@ -227,7 +230,6 @@ def white_balance(img_bgr: np.ndarray, s: SceneInfo) -> np.ndarray:
     k_r = np.clip(g_m / r_m, 0.78, 1.28)
     k_b = np.clip(g_m / b_m, 0.78, 1.28)
 
-    # Night: blend with bright-is-white reference
     if s.scene in (SceneType.NIGHT, SceneType.NIGHT_COLD):
         v_bright = np.percentile(v, 99)
         mask_b = v > v_bright * 0.9
@@ -235,9 +237,8 @@ def white_balance(img_bgr: np.ndarray, s: SceneInfo) -> np.ndarray:
             bb, gb, rb = b[mask_b].mean(), g[mask_b].mean(), r[mask_b].mean()
             k_rb = np.clip(gb / (rb + 1e-6), 0.80, 1.25)
             k_bb = np.clip(gb / (bb + 1e-6), 0.80, 1.25)
-            blend = 0.4
-            k_r = (1 - blend) * k_r + blend * k_rb
-            k_b = (1 - blend) * k_b + blend * k_bb
+            k_r = 0.6 * k_r + 0.4 * k_rb
+            k_b = 0.6 * k_b + 0.4 * k_bb
 
     r_new = r * (1.0 + (k_r - 1.0) * s.wb_strength)
     b_new = b * (1.0 + (k_b - 1.0) * s.wb_strength)
@@ -250,7 +251,7 @@ def white_balance(img_bgr: np.ndarray, s: SceneInfo) -> np.ndarray:
 
 
 # ===========================================================================
-# Step 2: Two-pass denoising
+# Step 2: Denoising
 # ===========================================================================
 
 def _smoothstep(t):
@@ -258,13 +259,11 @@ def _smoothstep(t):
 
 
 def denoise_pre_gamma(v_u8: np.ndarray, s: SceneInfo) -> np.ndarray:
-    """Pre-gamma: bilateral on dark regions."""
     if s.denoise_pre < 1e-6:
         return v_u8
 
     v_f = v_u8.astype(np.float32)
     dark_weight = np.clip(1.0 - v_f / max(s.p75, 1), 0.0, 1.0)
-
     sigma_color = 30.0 * s.denoise_pre
     v_den = cv2.bilateralFilter(v_u8, 7, sigma_color, 5.0)
 
@@ -274,7 +273,6 @@ def denoise_pre_gamma(v_u8: np.ndarray, s: SceneInfo) -> np.ndarray:
 
 def denoise_post_gamma(v_enhanced: np.ndarray, v_original: np.ndarray,
                        s: SceneInfo) -> np.ndarray:
-    """Post-gamma: light bilateral on heavily boosted regions."""
     if s.denoise_post < 1e-6:
         return v_enhanced
 
@@ -293,43 +291,38 @@ def denoise_post_gamma(v_enhanced: np.ndarray, v_original: np.ndarray,
 
 
 # ===========================================================================
-# Step 3: S-curve tone mapping (the core)
+# Step 3: Bilateral decomposition + sky-safe enhancement (THE CORE)
 # ===========================================================================
 
-def build_s_curve(s: SceneInfo) -> np.ndarray:
-    """
-    Build 256-entry LUT (float32 in [0,1]).
+def _smoothstep_np(t):
+    """Vectorised smoothstep."""
+    return np.clip(t, 0, 1) ** 2 * (3.0 - 2.0 * np.clip(t, 0, 1))
 
-    Four-segment composite:
-      ① Linear bottom (V < linear_shadow_v) → prevents quantization artifacts
-      ② Shadow lift: V^gamma
-      ③ Midtone S-curve: Gaussian-weighted around v_lift ≈ 0.5
-      ④ Highlight roll-off: smoothstep toward identity, starts at p70, steep ^0.6
-         + gentle overexposure compression (p95-p98)
-    """
+
+def _build_v3_lut(s: SceneInfo, has_sun: bool) -> np.ndarray:
+    """Build v3-style S-curve LUT (float32 in [0,1])."""
     gamma    = s.shadow_gamma
     contrast = s.s_curve_contrast
     lin_v    = s.linear_shadow_v / 255.0
-    hi_start = s.hi_roll_start
-    hi_end   = s.hi_roll_end
-    oe_start = s.p95 / 255.0
-    oe_end   = s.p98 / 255.0
-    oe_gamma = s.oe_compress_gamma
     sigma_m  = 0.18
 
-    lut = np.empty(256, dtype=np.float32)
+    if has_sun:
+        hi_start = max(s.p85 / 255.0, 0.72)
+        hi_steep = 0.50
+    else:
+        hi_start = max(s.p90 / 255.0, 0.82)
+        hi_steep = 0.70
 
+    hi_end = max(s.p98 / 255.0, hi_start + 0.06)
+
+    lut = np.empty(256, dtype=np.float32)
     for i in range(256):
         v = i / 255.0
-
-        # ① + ② Shadow lift
         if v <= lin_v and lin_v > 0:
-            v_target = lin_v ** gamma
-            v_lift = v * (v_target / lin_v)
+            v_lift = v * (lin_v ** gamma) / lin_v
         else:
             v_lift = v ** gamma
 
-        # ③ Midtone S-curve (Gaussian-weighted)
         vc = v_lift ** contrast
         eps = (1.0 - v_lift) ** contrast
         v_sc = vc / (vc + eps) if (vc + eps) > 1e-12 else v_lift
@@ -338,22 +331,64 @@ def build_s_curve(s: SceneInfo) -> np.ndarray:
         w_sc = np.exp(-d * d / (2.0 * sigma_m * sigma_m))
         v_mid = (1.0 - w_sc) * v_lift + w_sc * v_sc
 
-        # ④ Highlight roll-off (steepness scene-dependent)
         if v >= hi_start:
             t = min((v - hi_start) / (hi_end - hi_start + 1e-6), 1.0)
-            w_hi = _smoothstep(t) ** s.hi_roll_steep
+            w_hi = _smoothstep(t) ** hi_steep
             v_mid = (1.0 - w_hi) * v_mid + w_hi * v
-
-        # Overexposure compression (gentle, p95-p98)
-        if oe_end > oe_start and v >= oe_start:
-            t_oe = min((v - oe_start) / (oe_end - oe_start + 1e-6), 1.0)
-            w_oe = _smoothstep(t_oe) * 0.35
-            v_comp = v ** oe_gamma
-            v_mid = (1.0 - w_oe) * v_mid + w_oe * v_comp
 
         lut[i] = np.clip(v_mid, 0.0, 1.0)
 
     return lut
+
+
+def enhance_v_channel(v_u8: np.ndarray, s: SceneInfo) -> np.ndarray:
+    """
+    Retinex-based enhancement for sun/backlight scenes.
+
+    Inspired by CLIP-LIT (ICCV 2023) and classical Retinex theory:
+      1. Decompose V into illumination (smooth) + reflectance (texture)
+      2. Apply S-curve enhancement to illumination layer ONLY
+      3. Reflectance stays mostly unchanged → no halo amplification
+      4. Recombine: V_out = enhanced_illum × reflectance
+
+    The illumination layer around the sun is already smooth (it IS the glow).
+    Enhancing it cannot create edges because there are no edges to begin with.
+
+    For non-sun scenes, falls back to direct v3 S-curve.
+    """
+    has_sun = (s.p99 > 245)
+
+    if not has_sun:
+        # Direct v3 curve — no Retinex needed
+        lut = _build_v3_lut(s, False)
+        return cv2.LUT(v_u8, (lut * 255).astype(np.uint8))
+
+    # ── Retinex decomposition (sun scene) ──
+    v_f = v_u8.astype(np.float32) / 255.0
+
+    # Illumination: heavily smoothed bilateral — edge-preserving but
+    # the sun→sky gradient is a genuine illumination gradient, not an edge.
+    # Large sigmaColor=80 groups the entire sky+sun into one smooth region.
+    illum_u8 = cv2.bilateralFilter(v_u8, 31, 80, 80)
+    illum = illum_u8.astype(np.float32) / 255.0
+
+    # Reflectance: texture / detail
+    refl = v_f / (illum + 1e-6)
+    refl = np.clip(refl, 0.3, 3.0)
+
+    # ── Enhance illumination with v3 S-curve ──
+    lut = _build_v3_lut(s, True)
+    illum_enh = cv2.LUT(illum_u8, (lut * 255).astype(np.uint8)).astype(np.float32) / 255.0
+
+    # ── Mild detail boost in reflectance (NOT in sky) ──
+    # Only boost reflectance where illumination is dark (ground), not in sky
+    detail_boost = 1.0 + 0.20 * (1.0 - illum)  # +20% in deep shadow, 0% in sky
+    refl = np.clip(refl * detail_boost, 0.3, 3.0)
+
+    # ── Recombine ──
+    v_out = illum_enh * refl
+
+    return np.clip(v_out * 255.0, 0, 255).astype(np.uint8)
 
 
 # ===========================================================================
@@ -383,86 +418,32 @@ def dynamic_clahe_blend(v_curved: np.ndarray, s: SceneInfo) -> np.ndarray:
 
 
 # ===========================================================================
-# Step 5: Sun halo suppression
-# ===========================================================================
-
-def suppress_sun_halo(v_enhanced: np.ndarray,
-                      v_original: np.ndarray,
-                      s: SceneInfo) -> np.ndarray:
-    """
-    Detect sun core + surrounding halo.
-
-    Uses EXPONENTIAL falloff (not linear) to eliminate hard ring artifacts.
-    Weight is a product of spatial proximity AND V-based brightness,
-    so the halo naturally follows the image gradient rather than a fixed circle.
-
-    Only activates for daytime scenes with actual near-saturated pixels.
-    """
-    if s.scene in (SceneType.NIGHT, SceneType.NIGHT_COLD):
-        return v_enhanced
-
-    sun_thresh = max(s.p99, 240)
-    sun_core = (v_original > sun_thresh).astype(np.uint8)
-
-    if sun_core.sum() < 50:
-        return v_enhanced
-
-    # --- Spatial weight: exponential falloff (no hard edge) ---
-    dist = cv2.distanceTransform(1 - sun_core, cv2.DIST_L2, 3)
-    spatial_w = np.exp(-dist / 80.0)   # smooth, never hits 0 abruptly
-    spatial_w[sun_core > 0] = 0.0      # skip sun core itself
-
-    # --- V-based weight: how close is this pixel to overexposure? ---
-    v_orig_f = v_original.astype(np.float32)
-    v_w = np.clip((v_orig_f - s.p95) / (sun_thresh - s.p95 + 1e-6), 0.0, 1.0)
-
-    # Combined halo weight
-    halo_raw = spatial_w * v_w
-
-    if halo_raw.max() < 1e-6:
-        return v_enhanced
-
-    # Large-radius blur to eliminate any remaining edge
-    halo_weight = cv2.GaussianBlur(halo_raw.astype(np.float32), (51, 51), 20.0)
-
-    # ---- 1. Gentle brightness reduction ----
-    darken_amount = 0.05 * halo_weight
-    v_darkened = v_enhanced.astype(np.float32) * (1.0 - darken_amount)
-
-    # ---- 2. Light local contrast boost ----
-    v_blur = cv2.GaussianBlur(v_darkened, (0, 0), 3.0)
-    detail = v_darkened - v_blur
-    sharpen_amount = 0.25 * halo_weight
-    v_sharpened = v_darkened + detail * sharpen_amount
-
-    v_out = (1.0 - halo_weight) * v_enhanced.astype(np.float32) + halo_weight * v_sharpened
-
-    return np.clip(v_out, 0, 255).astype(np.uint8)
-
-
-# ===========================================================================
-# Step 6: Saturation compensation
+# Step 5: Saturation compensation
 # ===========================================================================
 
 def saturation_compensate(h: np.ndarray, s: np.ndarray,
                           v_old: np.ndarray, v_new: np.ndarray,
                           info: SceneInfo) -> np.ndarray:
+    # Overexposed regions (V > p95): freeze saturation
+    oe_mask = (v_old.astype(np.float32) > info.p95).astype(np.float32)
+    oe_mask = cv2.GaussianBlur(oe_mask, (7, 7), 2.0)
+
     v_ratio = np.clip(v_new.astype(np.float32) / (v_old.astype(np.float32) + 1e-6),
                       0.4, 2.5)
 
     v_center = v_old.astype(np.float32) / 255.0
     brightness_exp = 0.65 - 0.30 * np.clip(v_center / 0.6, 0.0, 1.0)
 
-    # Hue-dependent modulation
     h_f = h.astype(np.float32)
     hue_factor = np.ones_like(h_f, dtype=np.float32)
-    hue_factor[(h_f < 15) | (h_f >= 165)] = 0.88          # red
-    hue_factor[(h_f >= 35) & (h_f < 85)]  = 1.05          # green (v4 had 1.15, too warm)
-    hue_factor[(h_f >= 95) & (h_f < 125)] = 0.85          # blue
-    hue_factor[(h_f >= 135) & (h_f < 155)] = 0.85         # purple
+    hue_factor[(h_f < 15) | (h_f >= 165)] = 0.88
+    hue_factor[(h_f >= 35) & (h_f < 85)]  = 1.05
+    hue_factor[(h_f >= 95) & (h_f < 125)] = 0.85
+    hue_factor[(h_f >= 135) & (h_f < 155)] = 0.85
 
     s_scale = np.power(v_ratio, brightness_exp) * hue_factor * info.sat_global_boost
     s_scale = np.clip(s_scale, 0.5, 2.2)
+    s_scale = s_scale * (1.0 - oe_mask) + 1.0 * oe_mask
 
     s_new = s.astype(np.float32) * s_scale
     return np.clip(s_new, 0, 255).astype(np.uint8)
@@ -473,45 +454,35 @@ def saturation_compensate(h: np.ndarray, s: np.ndarray,
 # ===========================================================================
 
 def enhance(img_bgr: np.ndarray) -> np.ndarray:
-    # 0. Scene analysis
     info = analyse_scene(img_bgr)
-
-    # 1. White balance
     img_wb = white_balance(img_bgr, info)
 
-    # 2. HSV
     hsv = cv2.cvtColor(img_wb, cv2.COLOR_BGR2HSV).astype(np.float32)
     h, s, v_orig = cv2.split(hsv)
     v_u8 = v_orig.astype(np.uint8)
 
-    # 3a. Pre-gamma denoise
+    # Denoise (pre)
     v_denoised = denoise_pre_gamma(v_u8, info)
 
-    # 3b. S-curve (no sky detection — roll-off is in the curve itself)
-    lut = build_s_curve(info)
-    v_curved = cv2.LUT(v_denoised, (lut * 255).astype(np.uint8))
+    # v3 S-curve with sun-adaptive roll-off
+    v_curved = enhance_v_channel(v_denoised, info)
 
-    # 3c. Post-gamma denoise
-    v_denoised2 = denoise_post_gamma(v_curved, v_denoised, info)
+    # CLAHE blend (v3's local contrast enhancement)
+    v_enhanced = dynamic_clahe_blend(v_curved, info)
 
-    # 4. Dynamic CLAHE
-    v_enhanced = dynamic_clahe_blend(v_denoised2, info)
+    # Denoise (post, on boosted regions)
+    v_enhanced = denoise_post_gamma(v_enhanced, v_denoised, info)
 
-    # 5. Sun halo suppression
-    v_enhanced = suppress_sun_halo(v_enhanced, v_u8, info)
-
-    # 6. Saturation
+    # Saturation
     s_new = saturation_compensate(h, s, v_u8.astype(np.float32),
                                   v_enhanced.astype(np.float32), info)
 
-    # 7. Merge
-    result_hsv = cv2.merge([h.astype(np.uint8), s_new,
-                            v_enhanced.astype(np.uint8)])
+    result_hsv = cv2.merge([h.astype(np.uint8), s_new, v_enhanced])
     return cv2.cvtColor(result_hsv, cv2.COLOR_HSV2BGR)
 
 
 # ===========================================================================
-# Utility
+# Evaluation metrics
 # ===========================================================================
 
 def entropy(img_bgr: np.ndarray) -> float:
@@ -521,17 +492,63 @@ def entropy(img_bgr: np.ndarray) -> float:
     return float(-np.sum(hist[hist > 0] * np.log2(hist[hist > 0])))
 
 
+def overexposure_ratio(v_channel: np.ndarray) -> float:
+    """% of pixels at or near saturation (>250)."""
+    return float((v_channel > 250).sum()) / v_channel.size * 100.0
+
+
+def sky_gradient_error(v_channel: np.ndarray) -> float:
+    """
+    Sky smoothness metric: mean Laplacian variance in the top 50% of image.
+    Lower = smoother sky gradient (better).
+    """
+    h, w = v_channel.shape
+    sky_region = v_channel[:h//2, :]  # top half
+
+    lap = cv2.Laplacian(sky_region.astype(np.float32), cv2.CV_32F)
+    return float(np.var(lap))
+
+
+def local_contrast(v_channel: np.ndarray) -> float:
+    """Mean local standard deviation (9x9). Higher = more texture."""
+    v_f = v_channel.astype(np.float32)
+    kernel = np.ones((9, 9), np.float32) / 81.0
+    local_mean = cv2.filter2D(v_f, -1, kernel)
+    local_sq   = cv2.filter2D(v_f * v_f, -1, kernel)
+    local_var  = np.maximum(local_sq - local_mean * local_mean, 0)
+    return float(np.sqrt(local_var).mean())
+
+
+def evaluate(img_bgr: np.ndarray, enhanced_bgr: np.ndarray) -> dict:
+    """Compute all metrics. Returns dict."""
+    v_orig = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)[:, :, 2]
+    v_enh  = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2HSV)[:, :, 2]
+
+    return {
+        'entropy':       entropy(enhanced_bgr),
+        'entropy_delta': entropy(enhanced_bgr) - entropy(img_bgr),
+        'overexp_pct':   overexposure_ratio(v_enh),
+        'overexp_delta': overexposure_ratio(v_enh) - overexposure_ratio(v_orig),
+        'sky_gradient':  sky_gradient_error(v_enh),
+        'local_contrast':local_contrast(v_enh),
+    }
+
+
 # ===========================================================================
 # CLI
 # ===========================================================================
 
 if __name__ == '__main__':
     import argparse
+    import json
 
-    ap = argparse.ArgumentParser(description='v4 Overexposure-Aware Enhancement')
+    ap = argparse.ArgumentParser(
+        description='v4 Overexposure-Aware Enhancement',
+        epilog='Example: python enhance_v4.py ./images/ -o ./output/ --metrics m.json')
     ap.add_argument('input', help='Input image or directory')
     ap.add_argument('-o', '--output', default='./output_v4')
     ap.add_argument('--ext', default='.jpg')
+    ap.add_argument('--metrics', default='', help='Save metrics JSON to path')
     args = ap.parse_args()
 
     os.makedirs(args.output, exist_ok=True)
@@ -542,26 +559,33 @@ if __name__ == '__main__':
     else:
         files = [args.input]
 
-    print(f"{'File':<50s}  {'Scene':>12s}  {'Ent in':>7s}  {'Ent out':>7s}  {'Delta':>7s}")
-    print('-' * 92)
+    all_metrics = {}
+
+    print(f"{'File':<50s}  {'Scene':>12s}  {'Ent Δ':>7s}  {'OE% Δ':>7s}  {'SkyGrd':>8s}  {'Contrast':>9s}")
+    print('-' * 100)
 
     for path in files:
         img = cv2.imread(path)
         if img is None:
-            print(f"  [SKIP] cannot read: {path}")
             continue
 
-        info = analyse_scene(img)
-        ent_in = entropy(img)
         result = enhance(img)
-        ent_out = entropy(result)
+        met = evaluate(img, result)
 
         basename = os.path.splitext(os.path.basename(path))[0]
         out_path = os.path.join(args.output, basename + '_enhanced' + args.ext)
         cv2.imwrite(out_path, result)
 
-        delta = ent_out - ent_in
-        symbol = '+' if delta > 0 else ' '
-        print(f"{basename:<50s}  {info.scene.value:>12s}  {ent_in:7.4f}  {ent_out:7.4f}  {symbol}{delta:6.4f}")
+        info = analyse_scene(img)
+        print(f"{basename:<50s}  {info.scene.value:>12s}  "
+              f"{met['entropy_delta']:+7.4f}  {met['overexp_delta']:+7.3f}  "
+              f"{met['sky_gradient']:8.2f}  {met['local_contrast']:9.2f}")
+
+        all_metrics[basename] = met
 
     print(f"\nDone. {len(files)} images saved to {args.output}/")
+
+    if args.metrics:
+        with open(args.metrics, 'w') as f:
+            json.dump(all_metrics, f, indent=2)
+        print(f"Metrics saved to {args.metrics}")
