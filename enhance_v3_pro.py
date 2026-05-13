@@ -495,20 +495,36 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
     # ── 5. Dynamic CLAHE blend ──
     v_enhanced = dynamic_clahe_blend(v_curved, info)
 
-    # ── 5b. Spatial halo protection ──
-    # Two-level mask to kill halo without over-protecting the whole sky:
-    #   - Inner (radius × 2.0):  strong blend (0.85 max) — sun core + close halo
-    #   - Outer (radius × 4.0):  gentle blend (0.30 max) — far halo fade
-    center, radius = _find_light_source(v_u8)
-    if center is not None:
-        inner = _get_halo_mask(v_u8.shape, center, radius * 2.0) * 0.85
-        outer = _get_halo_mask(v_u8.shape, center, radius * 4.0) * 0.30
-        h_mask = np.maximum(inner, outer)   # strongest near sun, faded far
+    # ── 5b. Combine halo + overexposure protection masks ──
+    protect_mask = np.zeros(v_u8.shape, dtype=np.float32)
+
+    # 5b-1: Sun halo mask (compact bright source)
+    sun_center, sun_radius = _find_light_source(v_u8)
+    if sun_center is not None:
+        inner = _get_halo_mask(v_u8.shape, sun_center, sun_radius * 2.0) * 0.85
+        outer = _get_halo_mask(v_u8.shape, sun_center, sun_radius * 4.0) * 0.30
+        protect_mask = np.maximum(protect_mask,
+                                  np.maximum(inner, outer).astype(np.float32))
+
+    # 5b-2: Overexposure mask (diffuse blown-out regions: clouds etc.)
+    oe_mask = _build_overexposure_mask(v_u8)
+    if oe_mask is not None:
+        protect_mask = np.maximum(protect_mask, oe_mask.astype(np.float32) * 0.65)
+
+    # Apply protection
+    if protect_mask.max() > 1e-6:
         v_enh_f = v_enhanced.astype(np.float32)
         v_orig_f = v_u8.astype(np.float32)
-        v_enhanced = np.clip(
-            v_enh_f * (1.0 - h_mask) + v_orig_f * h_mask,
-            0, 255).astype(np.uint8)
+
+        # Blend enhanced → original (prevents further brightening)
+        v_blended = v_enh_f * (1.0 - protect_mask) + v_orig_f * protect_mask
+
+        # Slight darkening on severely overexposed pixels (>240)
+        overexp = np.clip((v_orig_f - 230) / 25.0, 0.0, 1.0)
+        pullback = overexp * protect_mask * 0.08   # max 8% darkening
+        v_blended = v_blended * (1.0 - pullback)
+
+        v_enhanced = np.clip(v_blended, 0, 255).astype(np.uint8)
 
     # ── 6. Saturation compensation ──
     s_new = saturation_compensate(h, s, v_u8.astype(np.float32),
@@ -528,6 +544,47 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
 # ===========================================================================
 # v3-pro: Spatial halo protection helpers
 # ===========================================================================
+
+def _build_overexposure_mask(v_u8: np.ndarray):
+    """
+    Detect diffuse overexposed regions (clouds, blown-out sky) that are
+    NOT compact suns — these are missed by _find_light_source but still
+    need protection because the curve + CLAHE will push them to clip.
+
+    Criteria: large connected component of V > p97.5 with total area > 1%
+    of image. Returns a soft mask, or None if no overexposure detected.
+    """
+    # Fixed threshold: V > 235 captures blown-out clouds without false positives
+    # on normally exposed bright regions (which are typically V < 230)
+    _, mask = cv2.threshold(v_u8, 235, 255, cv2.THRESH_BINARY)
+
+    # Only activate if overexposure is significant (> 2% of image)
+    if mask.sum() < v_u8.size * 0.02:
+        return None
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+
+    total_area = v_u8.size
+    big_regions = []
+    for i in range(1, n_labels):
+        area = stats[i, cv2.CC_STAT_AREA]
+        if area > total_area * 0.003:  # > 0.3% of image
+            big_regions.append(i)
+
+    if not big_regions:
+        return None
+
+    # Build mask of all big overexposed regions
+    combined = np.zeros(v_u8.shape, dtype=np.uint8)
+    for idx in big_regions:
+        combined[labels == idx] = 255
+
+    # Dilate + heavy blur for soft transition
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+    combined = cv2.dilate(combined, kernel, iterations=1)
+    oe_mask = cv2.GaussianBlur(combined.astype(np.float32) / 255.0, (51, 51), 20)
+
+    return oe_mask
+
 
 def _find_light_source(v_u8: np.ndarray):
     """
@@ -602,6 +659,39 @@ def _suppress_sun_halo(img_bgr: np.ndarray,
 # Utility
 # ===========================================================================
 
+# ===========================================================================
+# 12-bit / 16-bit wrapper
+# ===========================================================================
+
+def enhance_wide(img_wide: np.ndarray) -> np.ndarray:
+    """
+    Accept 12-bit or 16-bit BGR input (uint16), auto-normalise to 8-bit,
+    process with v3-pro, denormalise back.
+
+    12-bit in uint16 container: max ≈ 4095*16 = 65520 → >>4 to 8-bit
+    16-bit full range: max ≈ 65535 → >>8 to 8-bit
+    """
+    if img_wide.dtype != np.uint16:
+        return enhance(img_wide)
+
+    vmax = img_wide.max()
+    if vmax < 4096:            # true 12-bit (0-4095)
+        shift = 4
+    elif vmax < 65536:          # 12-bit shifted / 16-bit
+        shift = 8 if vmax > 60000 else 4
+    else:
+        shift = 8
+
+    img_8u = (img_wide >> shift).astype(np.uint8)
+    result_8u = enhance(img_8u)
+    result_wide = (result_8u.astype(np.uint16) << shift)
+    # Carry low bits from original for smooth gradients
+    low_mask = (1 << shift) - 1
+    result_wide |= (img_wide & low_mask)
+
+    return result_wide
+
+
 def entropy(img_bgr: np.ndarray) -> float:
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
@@ -629,7 +719,7 @@ if __name__ == '__main__':
         files = sorted([
             os.path.join(args.input, f)
             for f in os.listdir(args.input)
-            if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))
+            if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'))
         ])
     else:
         files = [args.input]
@@ -638,15 +728,25 @@ if __name__ == '__main__':
     print('-' * 92)
 
     for path in files:
-        img = cv2.imread(path)
+        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
         if img is None:
             print(f"  [SKIP] cannot read: {path}")
             continue
 
-        info = analyse_scene(img)
-        ent_in = entropy(img)
-        result = enhance(img)
-        ent_out = entropy(result)
+        if img.dtype == np.uint16:
+            result16 = enhance_wide(img)
+            # Analyse and measure on 8-bit downscale
+            shift = 4 if img.max() < 4096 else 8
+            img8 = (img >> shift).astype(np.uint8)
+            info = analyse_scene(img8)
+            ent_in = entropy(img8)
+            ent_out = entropy((result16 >> shift).astype(np.uint8))
+            result = result16
+        else:
+            info = analyse_scene(img)
+            ent_in = entropy(img)
+            result = enhance(img)
+            ent_out = entropy(result)
 
         basename = os.path.splitext(os.path.basename(path))[0]
         out_path = os.path.join(args.output, basename + '_enhanced' + args.ext)
