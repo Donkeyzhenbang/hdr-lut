@@ -12,73 +12,90 @@ Exactly v3, plus spatial sun-region protection for BACKLIT scenes:
 Non-backlit scenes: 100% identical to v3.
 
 Environment: Python 3.8+, opencv-python >= 4.5, numpy >= 1.20
-Usage:  python enhance_v3_pro.py input.jpg -o output/
+Usage:  python3 enhance.py input.jpg output.png --cpu
 """
 
 import cv2
 import numpy as np
-from dataclasses import dataclass, field
-from typing import Tuple, Dict, Optional
+from dataclasses import dataclass
+from typing import Tuple
 from enum import Enum
-import os
 
 
 # ===========================================================================
 # Data structures
 # ===========================================================================
 
+
 class SceneType(Enum):
-    NORMAL       = 'normal'        # well-exposed, balanced
-    DIM_DAYLIGHT = 'dim_daylight'  # globally dim, daytime
-    BACKLIT      = 'backlit'       # bimodal, extreme contrast
-    NIGHT        = 'night'         # very dark, artificial lighting
-    NIGHT_COLD   = 'night_cold'    # very dark, cold color temp
+    NORMAL = "normal"  # well-exposed, balanced
+    DIM_DAYLIGHT = "dim_daylight"  # globally dim, daytime
+    BACKLIT = "backlit"  # bimodal, extreme contrast
+    NIGHT = "night"  # very dark, artificial lighting
+    NIGHT_COLD = "night_cold"  # very dark, cold color temp
 
 
 @dataclass
 class SceneInfo:
     """Extended scene analysis output."""
+
     # V-channel
-    mean:    float
-    std:     float
-    skew:    float
-    p5:      float; p10: float; p25: float; p50: float
-    p75:     float; p90: float; p95: float; p98: float; p99: float
+    mean: float
+    std: float
+    skew: float
+    p5: float
+    p10: float
+    p25: float
+    p50: float
+    p75: float
+    p90: float
+    p95: float
+    p98: float
+    p99: float
 
     # BGR per-channel means (for WB)
-    b_mean:  float; g_mean: float; r_mean: float
+    b_mean: float
+    g_mean: float
+    r_mean: float
 
     # Derived
-    scene:       SceneType = SceneType.NORMAL
-    is_bimodal:  bool      = False
-    bimodal_sep: float     = 0.0     # peak separation in gray levels
-    color_temp:  str       = 'neutral'  # 'warm' | 'neutral' | 'cold'
+    scene: SceneType = SceneType.NORMAL
+    is_bimodal: bool = False
+    bimodal_sep: float = 0.0  # peak separation in gray levels
+    color_temp: str = "neutral"  # 'warm' | 'neutral' | 'cold'
 
     # Enhancement parameters (populated after analysis)
-    shadow_gamma:       float = 0.55
-    s_curve_contrast:   float = 2.0
-    denoise_strength:   float = 0.0
-    wb_strength:        float = 0.0
-    highlight_start:    float = 0.80  # normalised [0-1]
-    highlight_end:      float = 0.97
-    overexpose_gamma:   float = 1.05  # slight compression for near-overexposed
+    shadow_gamma: float = 0.55
+    s_curve_contrast: float = 2.0
+    denoise_strength: float = 0.0
+    wb_strength: float = 0.0
+    highlight_start: float = 0.80  # normalised [0-1]
+    highlight_end: float = 0.97
+    overexpose_gamma: float = 1.05  # slight compression for near-overexposed
 
 
 # ===========================================================================
 # Step 0: Scene analysis
 # ===========================================================================
 
-def _detect_bimodal(v_u8: np.ndarray) -> Tuple[bool, float]:
+
+def _detect_bimodal(v_u8: np.ndarray, hist=None) -> Tuple[bool, float]:
     """Check if the V histogram is bimodal. Returns (is_bimodal, peak_sep)."""
-    hist = cv2.calcHist([v_u8], [0], None, [256], [0, 256]).ravel()
+    if hist is None:
+        hist = cv2.calcHist([v_u8], [0], None, [256], [0, 256]).ravel()
     hist_sm = cv2.GaussianBlur(hist.astype(np.float32), (1, 5), 2.0).ravel()
+    min_height = hist_sm.mean() * 0.3
 
     # Find local maxima
     peaks = []
     for i in range(2, 254):
-        if hist_sm[i] > hist_sm[i-1] and hist_sm[i] > hist_sm[i+1] and \
-           hist_sm[i] > hist_sm[i-2] and hist_sm[i] > hist_sm[i+2] and \
-           hist_sm[i] > hist_sm.mean() * 0.3:
+        if (
+            hist_sm[i] > hist_sm[i - 1]
+            and hist_sm[i] > hist_sm[i + 1]
+            and hist_sm[i] > hist_sm[i - 2]
+            and hist_sm[i] > hist_sm[i + 2]
+            and hist_sm[i] > min_height
+        ):
             peaks.append(i)
 
     if len(peaks) >= 2:
@@ -94,36 +111,50 @@ def _detect_bimodal(v_u8: np.ndarray) -> Tuple[bool, float]:
 
 def _estimate_color_temp(b_mean: float, g_mean: float, r_mean: float) -> str:
     br = b_mean / (r_mean + 1e-6)
-    if br > 1.12:   return 'cold'
-    if br < 0.88:   return 'warm'
-    return 'neutral'
+    if br > 1.12:
+        return "cold"
+    if br < 0.88:
+        return "warm"
+    return "neutral"
 
 
-def analyse_scene(img_bgr: np.ndarray) -> SceneInfo:
+def _u8_percentiles(src, q, hist=None):
+    # Match NumPy's linear interpolation on the sorted uint8 pixels.
+    if hist is None:
+        hist = cv2.calcHist([src], [0], None, [256], [0, 256]).ravel()
+    cumulative = np.cumsum(hist, dtype=np.int64)
+    rank = (src.size - 1) * (np.asarray(q, dtype=np.float64) / 100.0)
+    low = np.floor(rank)
+    fraction = rank - low
+    a = np.searchsorted(cumulative, low, side="right")
+    b = np.searchsorted(cumulative, np.ceil(rank), side="right")
+    delta = b - a
+    return np.where(fraction >= 0.5, b - delta * (1.0 - fraction), a + delta * fraction)
+
+
+def analyse_scene(img_bgr: np.ndarray, *, diagnostics=True) -> SceneInfo:
     """
     Full scene analysis: histogram stats, bimodality, colour temperature,
     scene classification, and derived enhancement parameters.
     """
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    v_u8 = hsv[:, :, 2]
-    h = hsv[:, :, 0].astype(np.float32)
-    s = hsv[:, :, 1].astype(np.float32)
-
-    b, g, r = cv2.split(img_bgr.astype(np.float32))
-    b_mean, g_mean, r_mean = float(b.mean()), float(g.mean()), float(r.mean())
+    b, g, r = cv2.split(img_bgr)
+    v_u8 = cv2.max(cv2.max(b, g), r)
+    b_mean, g_mean, r_mean = (float(c.mean(dtype=np.float32)) for c in (b, g, r))
 
     mean = float(v_u8.mean())
-    std  = float(v_u8.std())
-
-    # Skewness
-    v_f = v_u8.astype(np.float32)
-    skew = float(np.mean((v_f - mean) ** 3)) / (std ** 3 + 1e-6)
+    std = float(v_u8.std()) if diagnostics else 0.0
+    skew = (
+        float(np.mean((v_u8.astype(np.float32) - mean) ** 3)) / (std**3 + 1e-6)
+        if diagnostics
+        else 0.0
+    )
 
     # Percentiles
-    ps = np.percentile(v_u8, [5, 10, 25, 50, 75, 90, 95, 98, 99])
+    hist = cv2.calcHist([v_u8], [0], None, [256], [0, 256]).ravel()
+    ps = _u8_percentiles(v_u8, [5, 10, 25, 50, 75, 90, 95, 98, 99], hist)
     p5, p10, p25, p50, p75, p90, p95, p98, p99 = map(float, ps)
 
-    is_bimodal, bimodal_sep = _detect_bimodal(v_u8)
+    is_bimodal, bimodal_sep = _detect_bimodal(v_u8, hist)
     color_temp = _estimate_color_temp(b_mean, g_mean, r_mean)
 
     # ── Scene classification ──
@@ -135,11 +166,24 @@ def analyse_scene(img_bgr: np.ndarray) -> SceneInfo:
         scene = SceneType.NORMAL
 
     info = SceneInfo(
-        mean=mean, std=std, skew=skew,
-        p5=p5, p10=p10, p25=p25, p50=p50,
-        p75=p75, p90=p90, p95=p95, p98=p98, p99=p99,
-        b_mean=b_mean, g_mean=g_mean, r_mean=r_mean,
-        scene=scene, is_bimodal=is_bimodal, bimodal_sep=bimodal_sep,
+        mean=mean,
+        std=std,
+        skew=skew,
+        p5=p5,
+        p10=p10,
+        p25=p25,
+        p50=p50,
+        p75=p75,
+        p90=p90,
+        p95=p95,
+        p98=p98,
+        p99=p99,
+        b_mean=b_mean,
+        g_mean=g_mean,
+        r_mean=r_mean,
+        scene=scene,
+        is_bimodal=is_bimodal,
+        bimodal_sep=bimodal_sep,
         color_temp=color_temp,
     )
 
@@ -184,9 +228,9 @@ def _derive_params(s: SceneInfo):
         s.denoise_strength = 0.0
 
     # --- white balance strength ---
-    if s.color_temp == 'cold':
+    if s.color_temp == "cold":
         s.wb_strength = 0.7
-    elif s.color_temp == 'warm':
+    elif s.color_temp == "warm":
         s.wb_strength = 0.3
     else:
         s.wb_strength = 0.0
@@ -198,19 +242,19 @@ def _derive_params(s: SceneInfo):
     # --- highlight transition points (normalised) ---
     if scene in (SceneType.NIGHT, SceneType.NIGHT_COLD):
         s.highlight_start = 0.70
-        s.highlight_end   = 0.95
+        s.highlight_end = 0.95
     elif scene == SceneType.DIM_DAYLIGHT:
         s.highlight_start = 0.75
-        s.highlight_end   = 0.96
+        s.highlight_end = 0.96
     elif scene == SceneType.BACKLIT:
         s.highlight_start = 0.72
-        s.highlight_end   = 0.97
+        s.highlight_end = 0.97
     else:
         s.highlight_start = 0.82
-        s.highlight_end   = 0.98
+        s.highlight_end = 0.98
 
     s.highlight_start = max(s.highlight_start, s.p90 / 255.0)
-    s.highlight_end   = max(s.highlight_end, s.highlight_start + 0.05)
+    s.highlight_end = max(s.highlight_end, s.highlight_start + 0.05)
 
     # --- overexposure compression gamma ---
     if scene == SceneType.BACKLIT:
@@ -224,6 +268,7 @@ def _derive_params(s: SceneInfo):
 # ===========================================================================
 # Step 1: Gray World white balance
 # ===========================================================================
+
 
 def white_balance(img_bgr: np.ndarray, s: SceneInfo) -> np.ndarray:
     """
@@ -258,17 +303,20 @@ def white_balance(img_bgr: np.ndarray, s: SceneInfo) -> np.ndarray:
     b_new = b * (1.0 + (k_b - 1.0) * s.wb_strength)
     g_new = g  # keep green as reference
 
-    result = cv2.merge([
-        np.clip(b_new, 0, 255).astype(np.uint8),
-        np.clip(g_new, 0, 255).astype(np.uint8),
-        np.clip(r_new, 0, 255).astype(np.uint8),
-    ])
+    result = cv2.merge(
+        [
+            np.clip(b_new, 0, 255).astype(np.uint8),
+            np.clip(g_new, 0, 255).astype(np.uint8),
+            np.clip(r_new, 0, 255).astype(np.uint8),
+        ]
+    )
     return result
 
 
 # ===========================================================================
 # Step 2: Adaptive bilateral denoising
 # ===========================================================================
+
 
 def _smoothstep(t):
     return t * t * (3.0 - 2.0 * t)
@@ -307,6 +355,7 @@ def denoise_adaptive(v_u8: np.ndarray, s: SceneInfo) -> np.ndarray:
 # Step 3: S-curve tone mapping
 # ===========================================================================
 
+
 def build_s_curve(s: SceneInfo) -> np.ndarray:
     """
     Build a 256-entry LUT.
@@ -320,12 +369,12 @@ def build_s_curve(s: SceneInfo) -> np.ndarray:
       3. Highlight roll-off:  smoothstep blend toward identity (hi_start→hi_end)
       4. Overexposure compress: gentle gamma>1 in p95-p98 range
     """
-    gamma    = s.shadow_gamma
+    gamma = s.shadow_gamma
     contrast = s.s_curve_contrast
     hi_start = s.highlight_start
-    hi_end   = s.highlight_end
+    hi_end = s.highlight_end
     oe_start = s.p95 / 255.0
-    oe_end   = s.p98 / 255.0
+    oe_end = s.p98 / 255.0
     oe_gamma = s.overexpose_gamma
 
     lut = np.empty(256, dtype=np.uint8)
@@ -338,10 +387,10 @@ def build_s_curve(s: SceneInfo) -> np.ndarray:
         v = i / 255.0
 
         # 1. Shadow lift
-        v_lift = v ** gamma
+        v_lift = v**gamma
 
         # 2. S-curve contrast — applied only near mid-gray
-        vc = v_lift ** contrast
+        vc = v_lift**contrast
         eps = (1.0 - v_lift) ** contrast
         if vc + eps > 1e-12:
             v_sc = vc / (vc + eps)
@@ -363,7 +412,7 @@ def build_s_curve(s: SceneInfo) -> np.ndarray:
         if oe_end > oe_start and v >= oe_start:
             t_oe = min((v - oe_start) / (oe_end - oe_start + 1e-6), 1.0)
             w_oe = _smoothstep(t_oe) * 0.3
-            v_compressed = v ** oe_gamma
+            v_compressed = v**oe_gamma
             v_mid = (1.0 - w_oe) * v_mid + w_oe * v_compressed
 
         lut[i] = np.clip(v_mid * 255.0, 0, 255)
@@ -374,6 +423,7 @@ def build_s_curve(s: SceneInfo) -> np.ndarray:
 # ===========================================================================
 # Step 4: Dynamic CLAHE blending
 # ===========================================================================
+
 
 def dynamic_clahe_blend(v_curved: np.ndarray, s: SceneInfo) -> np.ndarray:
     """
@@ -414,11 +464,10 @@ def dynamic_clahe_blend(v_curved: np.ndarray, s: SceneInfo) -> np.ndarray:
 # Step 5: Refined saturation compensation
 # ===========================================================================
 
-def saturation_compensate(h: np.ndarray,
-                          s: np.ndarray,
-                          v_old: np.ndarray,
-                          v_new: np.ndarray,
-                          info: SceneInfo) -> np.ndarray:
+
+def saturation_compensate(
+    h: np.ndarray, s: np.ndarray, v_old: np.ndarray, v_new: np.ndarray, info: SceneInfo
+) -> np.ndarray:
     """
     Hue-aware + brightness-dependent saturation compensation.
 
@@ -426,46 +475,36 @@ def saturation_compensate(h: np.ndarray,
     - Red/blue hues compensated conservatively (avoid artificial look).
     - Green/yellow hues get a slight boost (natural, pleasing).
     """
-    v_ratio = v_new.astype(np.float32) / (v_old.astype(np.float32) + 1e-6)
-    v_ratio = np.clip(v_ratio, 0.4, 2.5)
+    base, hue = _saturation_tables()
+    s_scale = np.clip(
+        base[(v_old.astype(np.int32) << 8) + v_new.astype(np.int32)]
+        * hue[h.astype(np.uint8)],
+        0.5,
+        2.0,
+    )
+    return np.clip(s.astype(np.float32) * s_scale, 0, 255).astype(np.uint8)
 
-    # --- Brightness-dependent exponent ---
-    v_center = v_old.astype(np.float32) / 255.0
-    # Dark pixels (< 60): exponent ~0.55, brighter pixels (> 150): exponent ~0.25
+
+def _saturation_tables():
+    if hasattr(_saturation_tables, "value"):
+        return _saturation_tables.value
+    codes = np.arange(256, dtype=np.float32)
+    v_old, v_new = codes[:, None], codes[None, :]
+    v_ratio = np.clip(v_new / (v_old + 1e-6), 0.4, 2.5)
+    v_center = v_old / 255.0
     brightness_exp = 0.55 - 0.30 * np.clip(v_center / 0.6, 0.0, 1.0)
-
-    # --- Hue-dependent modulation ---
-    h_f = h.astype(np.float32)  # 0-180 in OpenCV
-    hue_factor = np.ones_like(h_f, dtype=np.float32)
-
-    # Red region (0-15, 165-180):  ×0.88  (conservative, reds easily look fake)
-    mask_red = (h_f < 15) | (h_f >= 165)
-    hue_factor[mask_red] = 0.88
-
-    # Green region (35-85):       ×1.08  (greens can take more saturation)
-    mask_green = (h_f >= 35) & (h_f < 85)
-    hue_factor[mask_green] = 1.08
-
-    # Blue region (95-125):       ×0.85  (blues easily look artificial)
-    mask_blue = (h_f >= 95) & (h_f < 125)
-    hue_factor[mask_blue] = 0.85
-
-    # Purple region (135-155):    ×0.85
-    mask_purple = (h_f >= 135) & (h_f < 155)
-    hue_factor[mask_purple] = 0.85
-
-    # --- Combine ---
-    s_scale = np.power(v_ratio, brightness_exp) * hue_factor
-    s_scale = np.clip(s_scale, 0.5, 2.0)
-
-    s_new = s.astype(np.float32) * s_scale
-
-    return np.clip(s_new, 0, 255).astype(np.uint8)
+    hue = np.ones(256, dtype=np.float32)
+    hue[:15] = hue[165:] = 0.88
+    hue[35:85] = 1.08
+    hue[95:125] = hue[135:155] = 0.85
+    _saturation_tables.value = np.power(v_ratio, brightness_exp).ravel(), hue
+    return _saturation_tables.value
 
 
 # ===========================================================================
 # Main pipeline
 # ===========================================================================
+
 
 def enhance(img_bgr: np.ndarray) -> np.ndarray:
     """
@@ -475,15 +514,13 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
     Output: BGR uint8 enhanced image.
     """
     # ── 0. Scene analysis ──
-    info = analyse_scene(img_bgr)
+    info = analyse_scene(img_bgr, diagnostics=False)
 
     # ── 1. White balance ──
     img_wb = white_balance(img_bgr, info)
 
     # ── 2. Convert to HSV, work on V ──
-    hsv = cv2.cvtColor(img_wb, cv2.COLOR_BGR2HSV).astype(np.float32)
-    h, s, v_orig = cv2.split(hsv)
-    v_u8 = v_orig.astype(np.uint8)
+    h, s, v_u8 = cv2.split(cv2.cvtColor(img_wb, cv2.COLOR_BGR2HSV))
 
     # ── 3. Adaptive denoising (on original V, before any enhancement) ──
     v_denoised = denoise_adaptive(v_u8, info)
@@ -503,8 +540,9 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
     if sun_center is not None:
         inner = _get_halo_mask(v_u8.shape, sun_center, sun_radius * 2.0) * 0.85
         outer = _get_halo_mask(v_u8.shape, sun_center, sun_radius * 4.0) * 0.30
-        protect_mask = np.maximum(protect_mask,
-                                  np.maximum(inner, outer).astype(np.float32))
+        protect_mask = np.maximum(
+            protect_mask, np.maximum(inner, outer).astype(np.float32)
+        )
 
     # 5b-2: Overexposure mask (diffuse blown-out regions: clouds etc.)
     oe_mask = _build_overexposure_mask(v_u8)
@@ -521,18 +559,16 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
 
         # Slight darkening on severely overexposed pixels (>240)
         overexp = np.clip((v_orig_f - 230) / 25.0, 0.0, 1.0)
-        pullback = overexp * protect_mask * 0.08   # max 8% darkening
+        pullback = overexp * protect_mask * 0.08  # max 8% darkening
         v_blended = v_blended * (1.0 - pullback)
 
         v_enhanced = np.clip(v_blended, 0, 255).astype(np.uint8)
 
     # ── 6. Saturation compensation ──
-    s_new = saturation_compensate(h, s, v_u8.astype(np.float32),
-                                  v_enhanced.astype(np.float32), info)
+    s_new = saturation_compensate(h, s, v_u8, v_enhanced, info)
 
     # ── 7. Merge and convert back to BGR ──
-    result_hsv = cv2.merge([h.astype(np.uint8), s_new,
-                            v_enhanced.astype(np.uint8)])
+    result_hsv = cv2.merge([h, s_new, v_enhanced])
     result_bgr = cv2.cvtColor(result_hsv, cv2.COLOR_HSV2BGR)
 
     # ── 8. Sun halo suppression (safety net) ──
@@ -544,6 +580,7 @@ def enhance(img_bgr: np.ndarray) -> np.ndarray:
 # ===========================================================================
 # v3-pro: Spatial halo protection helpers
 # ===========================================================================
+
 
 def _build_overexposure_mask(v_u8: np.ndarray):
     """
@@ -600,7 +637,7 @@ def _find_light_source(v_u8: np.ndarray):
     """
     v_blur = cv2.GaussianBlur(v_u8, (21, 21), 7)
 
-    p995 = int(np.percentile(v_blur, 99.5))
+    p995 = int(_u8_percentiles(v_blur, 99.5))
     thresh = max(min(p995 - 5, 245), 200)
 
     _, mask = cv2.threshold(v_blur, thresh, 255, cv2.THRESH_BINARY)
@@ -630,28 +667,34 @@ def _find_light_source(v_u8: np.ndarray):
 def _get_halo_mask(shape, center, safe_radius):
     """Radial smoothstep mask: 1 at sun centre, 0 outside safe_radius."""
     h, w = shape
-    y, x = np.ogrid[:h, :w]
+    radius = max(safe_radius, 1.0)
+    x0 = max(0, int(np.floor(center[0] - radius)))
+    y0 = max(0, int(np.floor(center[1] - radius)))
+    x1 = min(w, int(np.ceil(center[0] + radius)) + 1)
+    y1 = min(h, int(np.ceil(center[1] + radius)) + 1)
+    y, x = np.ogrid[y0:y1, x0:x1]
     dist = np.sqrt((x - center[0]) ** 2 + (y - center[1]) ** 2)
-    t = np.clip(1.0 - dist / max(safe_radius, 1.0), 0.0, 1.0)
-    return (t ** 2 * (3.0 - 2.0 * t)).astype(np.float32)  # smoothstep
+    t = np.clip(1.0 - dist / radius, 0.0, 1.0)
+    out = np.zeros(shape, dtype=np.float32)
+    out[y0:y1, x0:x1] = t**2 * (3.0 - 2.0 * t)
+    return out
 
 
-def _suppress_sun_halo(img_bgr: np.ndarray,
-                       strength: float = 0.10,
-                       sigma: float = 30.0) -> np.ndarray:
+def _suppress_sun_halo(
+    img_bgr: np.ndarray, strength: float = 0.10, sigma: float = 30.0
+) -> np.ndarray:
     """Post-BGR Gaussian distance attenuation on sun core."""
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     _, sun_core = cv2.threshold(gray, 250, 255, cv2.THRESH_BINARY)
-    contours, _ = cv2.findContours(sun_core, cv2.RETR_EXTERNAL,
-                                    cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(sun_core, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours or max(cv2.contourArea(c) for c in contours) < 50:
         return img_bgr
     dist = cv2.distanceTransform(255 - sun_core, cv2.DIST_L2, 5)
-    halo_mask = np.exp(-(dist.astype(np.float32) ** 2) / (2.0 * sigma ** 2))
+    halo_mask = np.exp(-(dist.astype(np.float32) ** 2) / (2.0 * sigma**2))
     halo_mask = np.clip(halo_mask, 0.0, 1.0)
     result = img_bgr.astype(np.float32)
     for c in range(3):
-        result[:, :, c] *= (1.0 - halo_mask * strength)
+        result[:, :, c] *= 1.0 - halo_mask * strength
     return np.clip(result, 0, 255).astype(np.uint8)
 
 
@@ -662,6 +705,7 @@ def _suppress_sun_halo(img_bgr: np.ndarray,
 # ===========================================================================
 # 12-bit / 16-bit wrapper
 # ===========================================================================
+
 
 def enhance_wide(img_wide: np.ndarray) -> np.ndarray:
     """
@@ -675,85 +719,18 @@ def enhance_wide(img_wide: np.ndarray) -> np.ndarray:
         return enhance(img_wide)
 
     vmax = img_wide.max()
-    if vmax < 4096:            # true 12-bit (0-4095)
+    if vmax < 4096:  # true 12-bit (0-4095)
         shift = 4
-    elif vmax < 65536:          # 12-bit shifted / 16-bit
+    elif vmax < 65536:  # 12-bit shifted / 16-bit
         shift = 8 if vmax > 60000 else 4
     else:
         shift = 8
 
     img_8u = (img_wide >> shift).astype(np.uint8)
     result_8u = enhance(img_8u)
-    result_wide = (result_8u.astype(np.uint16) << shift)
+    result_wide = result_8u.astype(np.uint16) << shift
     # Carry low bits from original for smooth gradients
     low_mask = (1 << shift) - 1
-    result_wide |= (img_wide & low_mask)
+    result_wide |= img_wide & low_mask
 
     return result_wide
-
-
-def entropy(img_bgr: np.ndarray) -> float:
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
-    hist = hist / hist.sum()
-    return float(-np.sum(hist[hist > 0] * np.log2(hist[hist > 0])))
-
-
-# ===========================================================================
-# CLI
-# ===========================================================================
-
-if __name__ == '__main__':
-    import argparse
-
-    ap = argparse.ArgumentParser(description='v3 Scene-Aware Enhancement')
-    ap.add_argument('input', help='Input image or directory')
-    ap.add_argument('-o', '--output', default='./output_v3',
-                    help='Output directory (default: ./output_v3)')
-    ap.add_argument('--ext', default='.jpg', help='Output extension')
-    args = ap.parse_args()
-
-    os.makedirs(args.output, exist_ok=True)
-
-    if os.path.isdir(args.input):
-        files = sorted([
-            os.path.join(args.input, f)
-            for f in os.listdir(args.input)
-            if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'))
-        ])
-    else:
-        files = [args.input]
-
-    print(f"{'File':<50s}  {'Scene':>12s}  {'Ent in':>7s}  {'Ent out':>7s}  {'Delta':>7s}")
-    print('-' * 92)
-
-    for path in files:
-        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            print(f"  [SKIP] cannot read: {path}")
-            continue
-
-        if img.dtype == np.uint16:
-            result16 = enhance_wide(img)
-            # Analyse and measure on 8-bit downscale
-            shift = 4 if img.max() < 4096 else 8
-            img8 = (img >> shift).astype(np.uint8)
-            info = analyse_scene(img8)
-            ent_in = entropy(img8)
-            ent_out = entropy((result16 >> shift).astype(np.uint8))
-            result = result16
-        else:
-            info = analyse_scene(img)
-            ent_in = entropy(img)
-            result = enhance(img)
-            ent_out = entropy(result)
-
-        basename = os.path.splitext(os.path.basename(path))[0]
-        out_path = os.path.join(args.output, basename + '_enhanced' + args.ext)
-        cv2.imwrite(out_path, result)
-
-        delta = ent_out - ent_in
-        symbol = '+' if delta > 0 else ' '
-        print(f"{basename:<50s}  {info.scene.value:>12s}  {ent_in:7.4f}  {ent_out:7.4f}  {symbol}{delta:6.4f}")
-
-    print(f"\nDone. {len(files)} images saved to {args.output}/")

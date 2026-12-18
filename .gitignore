@@ -1,0 +1,9 @@
+# Source-only repository. Explicitly allow files reviewed for deployment.
+*
+!/.gitignore
+!/README.md
+!/Makefile
+!/enhance.py
+!/enhance_v3_pro_cuda.py
+!/enhance_v3_pro_fast.py
+!/lut_accel.cu
